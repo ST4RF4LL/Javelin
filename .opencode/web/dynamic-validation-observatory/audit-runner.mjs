@@ -353,6 +353,13 @@ async function git(repositoryPath, args) {
   return result.stdout.trim();
 }
 
+async function requireRecoverySourceDirectory(audit, repository) {
+  const info = await stat(repository.path).catch(() => null);
+  if (!info?.isDirectory() || (audit.source_kind === "directory" && await realpath(repository.path).catch(() => null) !== repository.path)) {
+    throw Object.assign(new Error("源码范围不存在、不可读取或目录链接已变化，不能恢复。"), { statusCode: 422, code: "target-source-unavailable" });
+  }
+}
+
 function publicRepository(repository, facts = {}, activity = {}) {
   const issues = [];
   if (!facts.git_repository) issues.push("不是可用的 Git 工作树");
@@ -1186,7 +1193,7 @@ export class AuditRunner extends EventEmitter {
     return path;
   }
 
-  async prepareExecutionWorkspace(audit, repository) {
+  async prepareExecutionWorkspace(audit, repository, { reuseSourceBaseline = false } = {}) {
     const workspaceRoot = join(this.executionRoot, audit.id);
     const storageNamespace = repository.storage_namespace ?? repository.id;
     const reportsRoot = join(this.artifactsRoot, storageNamespace);
@@ -1210,14 +1217,23 @@ export class AuditRunner extends EventEmitter {
         environment_digest: audit.private_context?.test_environment?.sha256 })).digest("hex");
       paths.source_binding = null;
     } else {
-      await this.ensureSourceBaseline(audit, repository, paths);
+      if (reuseSourceBaseline) await requireRecoverySourceDirectory(audit, repository);
+      await this.ensureSourceBaseline(audit, repository, paths, { reuseSourceBaseline });
       paths.source_binding = await this.ensureSourceBinding(audit, repository, paths);
     }
     await writeFile(join(workspaceRoot, "audit-workspace.json"), `${JSON.stringify({ audit_id: audit.id, repository_id: repository.id, storage_namespace: storageNamespace, ...paths }, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
     return paths;
   }
 
-  async ensureSourceBaseline(audit, repository, paths) {
+  async ensureSourceBaseline(audit, repository, paths, { reuseSourceBaseline = false } = {}) {
+    if (reuseSourceBaseline && audit.source_baseline?.path) {
+      try {
+        if ((await stat(audit.source_baseline.path)).isFile()) return audit.source_baseline;
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+        // A missing manifest can still be rebuilt when the original files are available.
+      }
+    }
     const directory = join(paths.reports_root, "coverage");
     const path = join(directory, `source-baseline.${audit.id}.json`);
     const temporaryPath = join(directory, `source-baseline.${audit.id}.${process.pid}.${randomUUID()}.next.json`);
@@ -1433,7 +1449,11 @@ export class AuditRunner extends EventEmitter {
     this.dispatching.add(id);
     try {
       audit.queue = { ...queue, dispatched_at: new Date().toISOString() };
-      const start = () => this.start(audit, repository, { resume, existingSessionId: resume ? providerSessionId(queue.provider_session_id) : null });
+      const start = () => this.start(audit, repository, {
+        resume,
+        incremental: queue.incremental ?? Boolean(audit.incremental_audit),
+        existingSessionId: resume ? providerSessionId(queue.provider_session_id) : null,
+      });
       if (this.targetOperationGuard) await this.targetOperationGuard(audit, start);
       else await start();
       return publicAudit(audit);
@@ -2026,7 +2046,7 @@ export class AuditRunner extends EventEmitter {
     return publicAudit(audit);
   }
 
-  async start(audit, repository, { resume = false, existingSessionId = null, nativeSession = null } = {}) {
+  async start(audit, repository, { resume = false, incremental = false, existingSessionId = null, nativeSession = null } = {}) {
     if (isNativeAudit(audit) && !nativeSession) throw new Error('外部会话只能重新登记，不能另起主任务。');
     const engine = auditEngine(audit);
     // Codex's existing native entry still delegates its static workers to v1.
@@ -2047,12 +2067,13 @@ export class AuditRunner extends EventEmitter {
     if (audit.execution && !nativeSession) audit.execution.generation = randomUUID();
     await this.record(audit, resume ? "audit.recovering" : "audit.preparing", resume ? { recovery_count: audit.recovery_count, queue_mode: audit.queue?.mode ?? "recover" } : { queue_mode: audit.queue?.mode ?? "start" });
     if (engine === 'grow') await waitForInteractiveRelease(join(this.stateRoot, audit.id, 'agent-terminal-lease.json'));
-    const paths = await this.prepareExecutionWorkspace(audit, repository);
+    const reuseSourceBaseline = resume && !incremental;
+    const paths = await this.prepareExecutionWorkspace(audit, repository, { reuseSourceBaseline });
     audit.paths = paths;
     await this.record(audit, "audit.workspace.ready", paths);
     let memoryAdapter = null;
     if (this.memoryProvider && audit.audit_mode !== "dynamic") {
-      try { memoryAdapter = await this.memoryProvider(audit, repository, paths); }
+      try { memoryAdapter = await this.memoryProvider(audit, repository, paths, { reuseSourceBaseline }); }
       catch (error) {
         if (error.code === "memory-source-drift" || audit.product_campaign_id) throw error;
         audit.memory_gap = error.message; await this.recordLog(audit, "stderr", `长期记忆未就绪，静态审计继续：${error.message}`);
@@ -3006,23 +3027,20 @@ export class AuditRunner extends EventEmitter {
       }
       const repository = this.repositoryForAudit(audit);
       if (!repository) throw Object.assign(new Error("审计所属源码对象不可用。"), { statusCode: 422, code: "repository-not-allowed" });
-      const facts = audit.audit_mode === "dynamic" ? await configFacts(repository.config_path) : await this.repositoryFacts(repository);
+      const gitSource = audit.audit_mode !== "dynamic" && audit.source_kind !== "directory";
+      const facts = incremental && gitSource ? await this.repositoryFacts(repository) : await configFacts(repository.config_path);
       if (!facts.config_valid) {
         throw Object.assign(new Error("项目目录或工作台 OpenCode 配置已不可用，不能恢复。"), { statusCode: 422, code: "repository-not-ready" });
       }
       if (audit.source_kind === "directory") {
-        try {
-          const [canonical, info] = await Promise.all([realpath(repository.path), stat(repository.path)]);
-          if (!info.isDirectory() || canonical !== repository.path) throw new Error("source-path-drift");
-        } catch {
-          throw Object.assign(new Error("源码范围不存在、不可读取或目录链接已变化，不能恢复。"), { statusCode: 422, code: "target-source-unavailable" });
-        }
-      } else if (audit.audit_mode !== "dynamic") {
-        if (!facts.git_repository) throw Object.assign(new Error("项目目录缺少 Git 元数据，不能恢复。"), { statusCode: 422, code: "repository-not-ready" });
-        if (facts.commit !== audit.commit) {
+        await requireRecoverySourceDirectory(audit, repository);
+      } else if (gitSource) {
+        const commit = incremental ? facts.commit : await git(repository.path, ["rev-parse", "--verify", "HEAD"]).catch(() => null);
+        if (!commit) throw Object.assign(new Error("项目目录缺少 Git 元数据，不能恢复。"), { statusCode: 422, code: "repository-not-ready" });
+        if (incremental && commit !== audit.commit) {
           throw Object.assign(new Error(`源码目录已不在原提交 ${audit.commit}，工作台不会自动 checkout。`), { statusCode: 409, code: "recovery-source-commit-changed" });
         }
-        if (facts.dirty && audit.allow_dirty === false) {
+        if (incremental && facts.dirty && audit.allow_dirty === false) {
           throw Object.assign(new Error("源码目录在任务中断后出现未提交修改；为避免恢复到不同代码，已拒绝继续。"), { statusCode: 409, code: "recovery-source-dirty" });
         }
       }
@@ -3045,7 +3063,7 @@ export class AuditRunner extends EventEmitter {
       // A crash must not leave an idempotently accepted action marked completed.
       audit.status = "queued";
       delete audit.pause_checkpoint;
-      audit.queue = { mode: "recover", enqueued_at: new Date().toISOString(), provider_session_id: existingSessionId };
+      audit.queue = { mode: "recover", incremental, enqueued_at: new Date().toISOString(), provider_session_id: existingSessionId };
       await this.record(audit, incremental ? "audit.incremental.requested" : "audit.recovery.requested", {
         recovery_count: audit.recovery_count,
         recovery_mode: existingSessionId ? "session-and-artifacts" : "artifacts",

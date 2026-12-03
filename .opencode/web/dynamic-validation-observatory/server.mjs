@@ -426,7 +426,7 @@ export function createAuditWorkbenchServer({
   const productMemory = new ProductMemoryService({ products: productStore, runner, stateRoot: join(dirname(resolve(stateRoot)), "product-memory") });
   const productAudits = new ProductAuditService({ memory: productMemory, runner, products: productStore, stateRoot: join(dirname(resolve(stateRoot)), "product-audits"),
     createAudit: (input, key) => withTargetOperationLock(input.target_id, () => runner.createAuditFromTarget(input, key)) });
-  runner.memoryProvider = (audit, repository, paths) => productMemory.prepare(audit, repository, paths);
+  runner.memoryProvider = (audit, repository, paths, options) => productMemory.prepare(audit, repository, paths, options);
   runner.productCampaignGuard = id => productAudits.canDispatch(id);
   runner.productCampaignState = id => productMemory.store.db?.prepare('SELECT status FROM pm_campaigns WHERE id=?').get(id)?.status;
   const nativeSessions = agentAccessToken ? new NativeSessionController({ runner, token: agentAccessToken,

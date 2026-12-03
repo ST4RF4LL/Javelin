@@ -72,7 +72,7 @@ terminal.txt              # 任务结束时的最终只读画面（如可捕获�
 
 静态审计的 `run.json` 会持久化 `audit_id`、冻结提交、执行路径、OpenCode provider session id、恢复次数和事件序号。Runner 非零退出、接收到非取消类信号，或 OpenCode 以 0 退出但八环节物化校验不完整时进入 `interrupted`；工作台发现上次仍处于活动状态的任务时也会把它转换成可恢复的 `interrupted`，但不会在初始化阶段擅自终止仍可查看的精确 tmux 会话。
 
-“断点恢复”只接受 `failed`、`interrupted` 或 `cancelled` 状态。恢复前服务端重新检查登记目录、Git 元数据、工作台 OpenCode 配置和原提交；创建任务时未允许脏工作树的，恢复时仍拒绝新增未提交修改。通过门禁后，工作台只中止并关闭该任务记录的隔离 OpenCode/tmux 目标，复用同一 `audit_id`、工作区与制品；存在 provider session id 时通过 OpenCode `--session` 续接会话，否则以现有制品作为检查点继续。恢复 prompt 要求先校验落盘制品，重建半写入或摘要不匹配的内容，并从最早未完成阶段继续。
+“断点恢复”只接受 `failed`、`interrupted` 或 `cancelled` 状态。服务端确认原源码目录和工作台 OpenCode 配置可用后，复用任务首次保存的源码基线。中断后增删或修改文件、切换 Git 提交，都可以从原断点继续。尚无基线的历史任务会在恢复时首次生成基线。增量审计重试失败工作项时仍会核对源码与原基线。随后，工作台只中止并关闭该任务记录的隔离 OpenCode/tmux 目标，复用同一 `audit_id`、工作区与制品；存在 provider session id 时通过 OpenCode `--session` 续接会话，否则以现有制品作为检查点继续。恢复 prompt 要求先校验落盘制品，重建半写入或摘要不匹配的内容，并从最早未完成阶段继续。
 
 状态文件使用临时文件加原子 rename 更新；事件按审计串行写入并具有单调递增 `sequence`。日志在持久化前执行凭证形态脱敏和单行大小限制。
 

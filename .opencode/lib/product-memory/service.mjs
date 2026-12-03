@@ -44,13 +44,16 @@ export class ProductMemoryService {
     const root = this.store.db.prepare('SELECT overrides_json FROM pm_roots WHERE id=?').get(node.root_id);
     if (root) this.store.db.prepare('UPDATE pm_roots SET overrides_json=?,version=version+1,updated_at=? WHERE id=?').run(JSON.stringify({ ...parse(root.overrides_json, {}), [node.relative_path]: 'ignore' }), now(), node.root_id);
   }
-  async prepare(audit, repository, paths) {
+  async prepare(audit, repository, paths, { reuseSourceBaseline = false } = {}) {
     await this.ready;
     const target = this.products.targetById(audit.execution_spec?.target_id ?? audit.repository_id);
     if (!target) return null;
     const repo = await this.store.ensureRepo(target.product_id, target.id, paths.source_root);
-    const snapshot = await this.store.captureSnapshot(target.product_id, repo.id, paths.source_root);
     const existing = this.store.binding(audit.id);
+    if (existing) check(existing.product_id === target.product_id && existing.repo_id === repo.id, '本次审计的产品或源码仓库与长期记忆绑定不同。', 409, 'memory-source-drift');
+    const snapshot = reuseSourceBaseline && existing
+      ? this.store.snapshot(target.product_id, existing.snapshot_id)
+      : await this.store.captureSnapshot(target.product_id, repo.id, paths.source_root);
     if (existing) check(existing.snapshot_id === snapshot.id, '本次审计源码与已绑定的长期记忆快照不同，请新建审计。', 409, 'memory-source-drift');
     const binding = await this.store.bindAudit({ auditId: audit.id, productId: target.product_id, repoId: repo.id, snapshotId: snapshot.id,
       campaignId: existing?.campaign_id ?? null, mode: existing?.mode ?? audit.memory_mode ?? 'full' });

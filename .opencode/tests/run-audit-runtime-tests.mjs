@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, writeFile, readFile, rm, realpath } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { AuditRunner } from '../web/dynamic-validation-observatory/audit-runner.mjs';
@@ -89,6 +90,56 @@ test('增量入口在源码漂移时不改动任务面板', async t => {
   await assert.rejects(f.runner.action(audit.id, 'incremental', audit.version, 'source-drift'));
   assert.equal(await readFile(audit.task_board_path, 'utf8'), original); assert.equal(audit.status, 'completed');
   assert.equal(f.launches.length, 0);
+});
+
+test('逐文件审计更改目标内 OpenCode API 配置后，断点恢复沿用原任务板和浏览进度', async t => {
+  const f = await fixture(t);
+  const configPath = join(f.source, '.opencode', 'opencode.json');
+  const config = { provider: { fixture: { options: { baseURL: 'https://original.invalid/v1' } } } };
+  await atomicJson(configPath, config);
+  const created = await f.runner.createAuditFromTarget({ ...f.input, mining_strategies: ['file_sweep'] }, 'file-sweep-recovery');
+  const audit = f.runner.audits.get(created.id);
+  await f.runner.dispatchQueuedAudit(audit.id);
+  const store = f.runner.taskBoardServices.get(audit.id).store;
+  const entry = store.files({}).items.find(file => file.path === '.opencode/opencode.json');
+  assert.ok(entry);
+  const claim = await store.claimFile({ file_id: entry.file_id });
+  await store.readFile(f.source, claim);
+  await store.completeFile({ ...claim, outcome: 'BROWSED', summary: '已核对测试模型服务地址。', task_ids: [] }, f.source);
+  const original = store.snapshot();
+
+  f.launches[0].child.emit('close', 1, null);
+  await f.runner.completions.get(audit.id);
+  config.provider.fixture.options.baseURL = 'https://replacement.invalid/v1';
+  await atomicJson(configPath, config);
+  await f.runner.action(audit.id, 'recover', audit.version, 'recover-changed-api');
+  await f.runner.dispatchQueuedAudit(audit.id);
+  assert.equal(audit.status, 'running');
+  const recovered = f.runner.taskBoardServices.get(audit.id).store.snapshot();
+  assert.equal(recovered.scope_digest, original.scope_digest);
+  assert.deepEqual(recovered.file_sweep, original.file_sweep);
+});
+
+test('Git 工作树存在修改或切换提交后可以从原断点恢复', async t => {
+  const f = await fixture(t);
+  const git = (...args) => execFileSync('git', ['-C', f.source, '-c', 'user.name=Audit Test',
+    '-c', 'user.email=audit@example.invalid', '-c', 'commit.gpgSign=false', ...args]);
+  git('init', '-q'); git('add', 'main.js'); git('commit', '-qm', 'initial');
+  const repository = await f.runner.addRepository({ path: f.source }, 'register-git-recovery');
+  const created = await f.runner.createAudit({ repository_id: repository.id, bac_analysis: 'off' }, 'git-recovery');
+  const audit = f.runner.audits.get(created.id);
+  await f.runner.dispatchQueuedAudit(audit.id);
+  const baseline = await readFile(audit.source_baseline.path, 'utf8');
+  for (const change of ['dirty', 'commit']) {
+    f.launches.at(-1).child.emit('close', 1, null);
+    await f.runner.completions.get(audit.id);
+    if (change === 'dirty') await writeFile(join(f.source, 'main.js'), 'export const fixture = false;\n');
+    else git('commit', '-qam', 'change fixture');
+    await f.runner.action(audit.id, 'recover', audit.version, `git-recover-${change}`);
+    await f.runner.dispatchQueuedAudit(audit.id);
+    assert.equal(audit.status, 'running');
+    assert.equal(await readFile(audit.source_baseline.path, 'utf8'), baseline);
+  }
 });
 
 test('完成性 watchdog 与增量重开互斥，旧校验不能关闭新一轮任务', async t => {
@@ -178,10 +229,15 @@ test('外部会话失联保留制品、停止领取，不终止主进程；重�
   const command = (await hub.heartbeat(heartbeat)).command;
   await hub.heartbeat({ ...heartbeat, ack: { id: command.id } });
   now += 2000; await hub.check();
-  assert.equal((await hub.register(f.registration)).audit.status, 'paused', '暂停状态不能因重连而自动运行');
+  const paused = await hub.register(f.registration);
+  assert.equal(paused.audit.status, 'paused', '暂停状态不能因重连而自动运行');
   await writeFile(join(f.source, 'main.js'), 'changed frozen source\n');
-  await assert.rejects(hub.action(audit, 'resume', 'drift-recovery'));
-  assert.equal(audit.status, 'interrupted'); assert.equal(f.runner.taskBoardServices.has(audit.id), false);
+  await hub.action(audit, 'resume', 'drift-recovery');
+  const current = { audit_id: audit.id, client_id: paused.client_id };
+  const resume = (await hub.heartbeat(current)).command;
+  assert.equal(resume.action, 'resume');
+  assert.equal((await hub.heartbeat({ ...current, ack: { id: resume.id } })).status, 'running');
+  assert.equal(f.launches.length, 0);
 });
 
 test('执行状态单写入者；只读 Runner 不改运行状态或登记文件，不执行恢复', async t => {

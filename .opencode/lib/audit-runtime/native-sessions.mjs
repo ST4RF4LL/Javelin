@@ -25,9 +25,9 @@ export class NativeSessionController {
     pending.finally(() => { if (this.locks.get(key) === pending) this.locks.delete(key); }).catch(() => {});
     return pending;
   }
-  async restart(audit, session) {
+  async restart(audit, session, { incremental = false } = {}) {
     await this.runner.stopTaskBoard(audit); await this.runner.stopRuntimeTesting(audit);
-    try { await this.runner.start(audit, this.runner.repositoryForAudit(audit), { resume: true, nativeSession: session }); }
+    try { await this.runner.start(audit, this.runner.repositoryForAudit(audit), { resume: true, incremental, nativeSession: session }); }
     catch (error) {
       await this.runner.stopTaskBoard(audit); await this.runner.stopRuntimeTesting(audit);
       audit.status = 'interrupted'; audit.error = '当前会话的审计上下文恢复失败，请核对冻结的源码范围和已有制品。';
@@ -136,7 +136,7 @@ export class NativeSessionController {
       if (['pause', 'cancel'].includes(action)) { await this.runner.stopTaskBoard(audit); await this.runner.stopRuntimeTesting(audit); }
       if (action === 'incremental') await this.runner.prepareIncrementalAudit(audit, digest);
       if (['resume', 'recover', 'incremental'].includes(action) && !this.runner.taskBoardServices.has(audit.id)) {
-        await this.restart(audit, client.session);
+        await this.restart(audit, client.session, { incremental: action === 'incremental' });
         await this.runner.taskBoardServices.get(audit.id)?.pause();
         audit.recovery_count = (audit.recovery_count ?? 0) + 1;
       }

@@ -24,6 +24,35 @@ async function fixture(t) {
 }
 const fact = () => ({ kind: 'interface', entity_key: 'GET /entry', title: '入口接口', data: { method: 'GET', path: '/entry' }, evidence_refs: [{ path: 'main.py', line: 1 }] });
 
+test('断点恢复复用任务的长期记忆快照，首次建档仍采集当前源码', async t => {
+  const f = await fixture(t);
+  const paths = { source_root: f.source, reports_root: f.reports };
+  const original = f.store.binding(f.audit.id);
+  await writeFile(join(f.source, 'model.json'), '{}');
+  const capture = t.mock.method(f.store, 'captureSnapshot');
+  await f.memory.prepare(f.audit, {}, paths, { reuseSourceBaseline: true });
+  assert.equal(capture.mock.callCount(), 0);
+  assert.deepEqual(f.store.binding(f.audit.id), original);
+  assert.equal(f.audit.memory.snapshot_id, original.snapshot_id);
+
+  const other = { id: 'audit-no-binding', repository_id: f.target.id };
+  await f.memory.prepare(other, {}, paths, { reuseSourceBaseline: true });
+  assert.equal(capture.mock.callCount(), 1);
+  assert.notEqual(other.memory.snapshot_id, original.snapshot_id);
+  await assert.rejects(() => f.memory.prepare(f.audit, {}, paths), { code: 'memory-source-drift' });
+});
+
+test('恢复已有任务时验证长期记忆所属仓库', async t => {
+  const f = await fixture(t);
+  const source = join(f.root, 'another-source');
+  await mkdir(source);
+  const target = await f.products.createTarget(f.product.id, { name: '另一个仓库', source_scopes: [{ name: 'source', path: source }] });
+  const audit = { id: f.audit.id, repository_id: target.id };
+  await assert.rejects(() => f.memory.prepare(audit, {}, { source_root: source, reports_root: f.reports }, { reuseSourceBaseline: true }),
+    { code: 'memory-source-drift' });
+  assert.equal(f.store.binding(f.audit.id).snapshot_id, f.audit.memory.snapshot_id);
+});
+
 test('真实会话写观察、受控 HTTP 凭据不能升级为 TaskBoard 调度或人工反馈权限', async t => {
   const f = await fixture(t);
   await assert.rejects(() => f.memory.agentRequest(f.audit.id, { op: 'propose', input: fact() }), /真实 Agent 会话/);
